@@ -22,8 +22,18 @@ public enum VRoidHubError: Error, Sendable {
     case rateLimited(retryAfter: Date?)
     /// The response could not be interpreted.
     case invalidResponse
+    /// The API answered with a status that no other case covers and without
+    /// an error the API describes (a server failure, for example).
+    case unexpectedStatus(Int)
     /// An error returned by the VRoid Hub API.
     case api(code: String, message: String)
     case downloadFailed
     case cacheFailed
+
+    /// VRoid Hub failed on its side (a 5xx status), so the same request may
+    /// succeed later.
+    public var isServerFailure: Bool {
+        guard case .unexpectedStatus(let statusCode) = self else { return false }
+        return (500..<600).contains(statusCode)
+    }
 }

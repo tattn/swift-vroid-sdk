@@ -213,7 +213,7 @@ public struct VRoidHubAPI: Sendable {
         ], requiresAuthorization: false).authorized(by: accessToken)
         return VRoidHubCall(request: request) { response in
             guard (200..<300).contains(response.statusCode) else {
-                throw VRoidHubError.invalidResponse
+                throw VRoidHubError.unexpectedStatus(response.statusCode)
             }
         }
     }
@@ -347,7 +347,7 @@ public struct VRoidHubAPI: Sendable {
             switch response.statusCode {
             case 403: throw VRoidHubError.forbidden
             case 404: throw VRoidHubError.notFound
-            default: throw VRoidHubError.invalidResponse
+            default: throw VRoidHubError.unexpectedStatus(response.statusCode)
             }
         }
     }
@@ -385,7 +385,7 @@ public struct VRoidHubAPI: Sendable {
             default:
                 // Transient server failures must not be mistaken for a revoked
                 // session (callers end the session on unauthorized).
-                throw VRoidHubError.invalidResponse
+                throw VRoidHubError.unexpectedStatus(response.statusCode)
             }
             guard let payload = try? JSONDecoder().decode(TokenResponse.self, from: response.body) else {
                 throw VRoidHubError.invalidResponse

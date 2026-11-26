@@ -120,6 +120,9 @@ struct DecodingTests {
         guard case .unauthorized = thrown(401) else { Issue.record("401"); return }
         guard case .forbidden = thrown(403) else { Issue.record("403"); return }
         guard case .notFound = thrown(404) else { Issue.record("404"); return }
+        guard case .unexpectedStatus(503) = thrown(503) else { Issue.record("503"); return }
+        #expect(thrown(503)?.isServerFailure == true)
+        #expect(thrown(409)?.isServerFailure == false)
         #expect(thrown(200) == nil)
     }
 }
