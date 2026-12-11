@@ -118,12 +118,20 @@ struct VRoidModelCacheTests {
             VRoidDownloadLicense(id: "lic-\(version)", characterModelID: "m1", characterModelVersionID: version, expiresAt: .distantFuture)
         }
 
-        try cache.store(sealedData: Data("one".utf8), license: license("v1"))
-        try cache.store(sealedData: Data("two".utf8), license: license("v2"))
+        func store(_ sealed: String, _ version: String) throws {
+            let url = try cache.makeTemporarySealedFileURL()
+            try Data(sealed.utf8).write(to: url)
+            try cache.store(sealedFileAt: url, license: license(version))
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+        }
 
-        #expect(cache.sealedData(modelID: "m1", versionID: "v1") == nil)
+        try store("one", "v1")
+        try store("two", "v2")
+
+        #expect(cache.sealedFileURL(modelID: "m1", versionID: "v1") == nil)
         #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "Models/m1_v1.bin").path))
-        #expect(cache.sealedData(modelID: "m1", versionID: "v2") == Data("two".utf8))
+        let stored = try #require(cache.sealedFileURL(modelID: "m1", versionID: "v2"))
+        #expect(try Data(contentsOf: stored) == Data("two".utf8))
         #expect(cache.validLicense(modelID: "m1", versionID: "v2")?.id == "lic-v2")
     }
 }

@@ -28,7 +28,7 @@ intentionally independent and connect through plain `Data`/`URL` values.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tattn/swift-vroid-sdk.git", from: "0.2.0"),
+    .package(url: "https://github.com/tattn/swift-vroid-sdk.git", from: "0.3.0"),
 ]
 ```
 

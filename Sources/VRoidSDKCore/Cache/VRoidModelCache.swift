@@ -7,10 +7,12 @@ public import Foundation
 /// Persistent cache of downloaded model files, keyed by model version and
 /// kept while their download licenses allow.
 ///
-/// The caller seals (encrypts) the files: the cache stores and returns the
-/// sealed bytes as given, so that each platform can keep the key in its own
-/// secure storage. Plaintext model data must never be persisted. When sealed
-/// bytes fail to open, ``remove(modelID:versionID:)`` them and download again.
+/// The caller seals (encrypts) the files and reads and writes them itself:
+/// the cache only decides where they live and how long they are kept, so that
+/// each platform can keep the key in its own secure storage and stream a
+/// model without holding it in memory. Plaintext model data must never be
+/// persisted. When a sealed file fails to open,
+/// ``remove(modelID:versionID:)`` it and download again.
 ///
 /// Not thread-safe; serialize access to one instance.
 ///
@@ -19,7 +21,7 @@ public import Foundation
 /// <directory>/
 /// ├── metadata.json
 /// ├── Models/<modelID>_<versionID>.bin   (sealed by the caller)
-/// └── tmp/                               (plaintext scratch, purged on first use)
+/// └── tmp/                               (scratch, purged on first use)
 /// ```
 public final class VRoidModelCache {
     private struct Entry: Codable {
@@ -82,14 +84,13 @@ public final class VRoidModelCache {
         )
     }
 
-    /// The sealed model data, marking it as recently used.
-    public func sealedData(modelID: String, versionID: String) -> Data? {
+    /// The location of the sealed model file, marking it as recently used.
+    public func sealedFileURL(modelID: String, versionID: String) -> URL? {
         purgeLeftoversIfNeeded()
         let key = Self.key(modelID: modelID, versionID: versionID)
         guard loadMetadata().entries[key] != nil else { return nil }
-        // Map the sealed file instead of copying it into a heap buffer;
-        // opening it already allocates a full-size plaintext buffer.
-        guard let sealed = try? Data(contentsOf: modelFileURL(forKey: key), options: .mappedIfSafe) else {
+        let url = modelFileURL(forKey: key)
+        guard FileManager.default.fileExists(atPath: url.path) else {
             remove(modelID: modelID, versionID: versionID)
             return nil
         }
@@ -97,24 +98,35 @@ public final class VRoidModelCache {
         // and removal); losing a touch merely degrades LRU ordering, which
         // is not worth a file write per cache read.
         modifyMetadata { $0.entries[key]?.lastAccessedAt = dateProvider.now }
-        return sealed
+        return url
     }
 
     // MARK: Storage
 
-    /// Stores the sealed model file that `license` authorizes. Other versions
-    /// of the same model are removed: a newly issued license always names the
-    /// latest version.
-    public func store(sealedData: Data, license: VRoidDownloadLicense) throws {
+    /// A new location to write a sealed model file to before passing it to
+    /// ``store(sealedFileAt:license:)``. Remove it with
+    /// ``removeTemporaryFile(at:)`` if it is not stored; files left behind
+    /// (e.g. after a crash) are purged on the cache's first use.
+    public func makeTemporarySealedFileURL() throws -> URL {
+        try makeTemporaryFileURL(pathExtension: "bin")
+    }
+
+    /// Moves the sealed model file at `url` that `license` authorizes into
+    /// the cache. Other versions of the same model are removed: a newly
+    /// issued license always names the latest version.
+    public func store(sealedFileAt url: URL, license: VRoidDownloadLicense) throws {
         purgeLeftoversIfNeeded()
         // Load metadata first: the initial load may wipe the models directory
         // when the metadata file is missing or incompatible.
         _ = loadMetadata()
 
         let key = Self.key(modelID: license.characterModelID, versionID: license.characterModelVersionID)
+        let destination = modelFileURL(forKey: key)
+        let sizeBytes = Self.fileSize(at: url)
         do {
             try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
-            try sealedData.write(to: modelFileURL(forKey: key), options: .atomic)
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: url, to: destination)
         } catch {
             throw VRoidHubError.cacheFailed
         }
@@ -132,7 +144,7 @@ public final class VRoidModelCache {
                 downloadLicenseID: license.id,
                 downloadLicenseExpiresAt: license.expiresAt,
                 lastAccessedAt: dateProvider.now,
-                sizeBytes: sealedData.count
+                sizeBytes: sizeBytes
             )
             return outdated
         }
@@ -172,21 +184,14 @@ public final class VRoidModelCache {
         saveMetadata()
     }
 
-    // MARK: Temporary plaintext files
+    // MARK: Temporary files
 
-    /// Writes plaintext model data for a reader that needs a file. Remove it
-    /// with ``removeTemporaryFile(at:)`` as soon as it has been read; files
-    /// left behind (e.g. after a crash) are purged on the cache's first use.
-    public func makeTemporaryPlaintextFile(data: Data) throws -> URL {
-        purgeLeftoversIfNeeded()
-        do {
-            try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
-            let url = temporaryDirectory.appending(path: "\(UUID().uuidString).vrm")
-            try data.write(to: url, options: .atomic)
-            return url
-        } catch {
-            throw VRoidHubError.cacheFailed
-        }
+    /// A new location to write plaintext model data to for a reader that
+    /// needs a file. Remove it with ``removeTemporaryFile(at:)`` as soon as it
+    /// has been read; files left behind (e.g. after a crash) are purged on the
+    /// cache's first use.
+    public func makeTemporaryPlaintextFileURL() throws -> URL {
+        try makeTemporaryFileURL(pathExtension: "vrm")
     }
 
     public func removeTemporaryFile(at url: URL) {
@@ -196,6 +201,22 @@ public final class VRoidModelCache {
     }
 
     // MARK: Internals
+
+    private func makeTemporaryFileURL(pathExtension: String) throws -> URL {
+        purgeLeftoversIfNeeded()
+        do {
+            try FileManager.default.createDirectory(at: temporaryDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw VRoidHubError.cacheFailed
+        }
+        return temporaryDirectory.appending(path: "\(UUID().uuidString).\(pathExtension)")
+    }
+
+    private static func fileSize(at url: URL) -> Int {
+        // An NSNumber on Darwin, a UInt with FoundationEssentials elsewhere.
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size]
+        return (size as? UInt).map { Int($0) } ?? (size as? Int) ?? 0
+    }
 
     private static func key(modelID: String, versionID: String) -> String {
         "\(modelID)_\(versionID)"

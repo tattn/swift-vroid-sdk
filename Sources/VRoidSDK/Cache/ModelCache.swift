@@ -35,8 +35,12 @@ actor ModelCache {
     /// Decrypts and returns the cached model data. Corrupted entries are
     /// removed and reported as a miss.
     func modelData(modelID: String, versionID: String) -> Data? {
-        guard let sealed = files.sealedData(modelID: modelID, versionID: versionID) else { return nil }
-        guard let plaintext = try? cryptor.open(sealed) else {
+        guard let url = files.sealedFileURL(modelID: modelID, versionID: versionID) else { return nil }
+        // Map the sealed file instead of copying it into a heap buffer;
+        // opening it already allocates a full-size plaintext buffer.
+        guard let sealed = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let plaintext = try? cryptor.open(sealed)
+        else {
             files.remove(modelID: modelID, versionID: versionID)
             return nil
         }
@@ -44,7 +48,14 @@ actor ModelCache {
     }
 
     func store(modelData: Data, license: VRoidDownloadLicense) throws {
-        try files.store(sealedData: cryptor.seal(modelData), license: license)
+        let url = try files.makeTemporarySealedFileURL()
+        defer { files.removeTemporaryFile(at: url) }
+        do {
+            try cryptor.seal(modelData).write(to: url)
+        } catch {
+            throw VRoidHubError.cacheFailed
+        }
+        try files.store(sealedFileAt: url, license: license)
     }
 
     func updateLicenseIfPresent(_ license: VRoidDownloadLicense) -> Bool {
@@ -52,7 +63,14 @@ actor ModelCache {
     }
 
     func makeTemporaryPlaintextFile(data: Data) throws -> URL {
-        try files.makeTemporaryPlaintextFile(data: data)
+        let url = try files.makeTemporaryPlaintextFileURL()
+        do {
+            try data.write(to: url)
+        } catch {
+            files.removeTemporaryFile(at: url)
+            throw VRoidHubError.cacheFailed
+        }
+        return url
     }
 
     func removeTemporaryFile(at url: URL) {
