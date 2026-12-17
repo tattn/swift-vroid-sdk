@@ -153,6 +153,12 @@ Downloaded files are cached encrypted and keyed by model **and version**, so
 repeated downloads reuse the cache while the download license is valid, and an
 updated model is never served from a stale cache.
 
+The cache belongs to the session that downloaded it. `signOut()` removes it, and
+so does any request VRoid Hub rejects for the session (the user revoked the app
+on VRoid Hub). Before reusing a cached model, the client confirms the download
+license with VRoid Hub; only when VRoid Hub cannot be reached does a stored
+session suffice, and without one the cache is never used.
+
 ### Conditions of use
 
 VRoid Hub requires integrating apps to present each model's conditions of use.

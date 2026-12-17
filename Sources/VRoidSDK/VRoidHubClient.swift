@@ -103,43 +103,44 @@ public actor VRoidHubClient {
         do {
             return try await account()
         } catch VRoidHubError.unauthorized {
-            try? await tokenManager.clear()
+            // perform(_:) has already ended the session
             return nil
         }
     }
 
-    /// Revokes the current token (best effort) and clears the stored session.
+    /// Revokes the current token (best effort), clears the stored session,
+    /// and removes the cached models downloaded under it.
     public func signOut() async throws {
         if let token = try? await tokenManager.currentToken() {
             try? await oauth.revoke(accessToken: token.accessToken)
         }
-        try await tokenManager.clear()
+        try await endSession()
     }
 
     // MARK: - API
 
     public func account() async throws -> VRoidAccount {
-        try await client.perform(api.account())
+        try await perform(api.account())
     }
 
     /// The signed-in user's own character models.
     public func characterModels(
         options: VRoidCharacterModelsOptions = VRoidCharacterModelsOptions()
     ) async throws -> VRoidPage<VRoidCharacterModel> {
-        try await client.perform(api.characterModels(options: options))
+        try await perform(api.characterModels(options: options))
     }
 
     /// Fetches the page referenced by ``VRoidPage/next`` of any listing of
     /// character models.
     public func characterModels(pageAt url: URL) async throws -> VRoidPage<VRoidCharacterModel> {
-        try await client.perform(api.characterModels(pageAt: url))
+        try await perform(api.characterModels(pageAt: url))
     }
 
     /// Models the user hearted on VRoid Hub that are available to this
     /// application. The official guidelines require presenting each model's
     /// conditions of use before it is used.
     public func hearts(options: VRoidHeartsOptions = VRoidHeartsOptions()) async throws -> VRoidPage<VRoidCharacterModel> {
-        try await client.perform(api.hearts(options: options))
+        try await perform(api.hearts(options: options))
     }
 
     /// Character models picked by the VRoid Hub staff.
@@ -150,23 +151,23 @@ public actor VRoidHubClient {
     public func staffPicks(
         options: VRoidStaffPicksOptions = VRoidStaffPicksOptions()
     ) async throws -> VRoidPage<VRoidCharacterModel> {
-        try await client.perform(api.staffPicks(options: options))
+        try await perform(api.staffPicks(options: options))
     }
 
     /// Fetches the page referenced by a staff picks `next` URL.
     public func staffPicks(pageAt url: URL) async throws -> VRoidPage<VRoidCharacterModel> {
-        try await client.perform(api.staffPicks(pageAt: url))
+        try await perform(api.staffPicks(pageAt: url))
     }
 
     /// Searches public character models by keyword.
     public func searchCharacterModels(
         options: VRoidCharacterModelSearchOptions
     ) async throws -> VRoidPage<VRoidCharacterModel> {
-        try await client.perform(api.searchCharacterModels(options: options))
+        try await perform(api.searchCharacterModels(options: options))
     }
 
     public func characterModel(id: String) async throws -> VRoidCharacterModelDetail {
-        try await client.perform(api.characterModel(id: id))
+        try await perform(api.characterModel(id: id))
     }
 
     // MARK: - Lazy pagination
@@ -215,19 +216,19 @@ public actor VRoidHubClient {
     // MARK: - Download licenses
 
     public func downloadLicense(id: String) async throws -> VRoidDownloadLicense {
-        try await client.perform(api.downloadLicense(id: id))
+        try await perform(api.downloadLicense(id: id))
     }
 
     public func deleteDownloadLicense(id: String) async throws {
-        try await client.perform(api.deleteDownloadLicense(id: id))
+        try await perform(api.deleteDownloadLicense(id: id))
     }
 
     // MARK: - Model download
 
     /// Downloads a model file into the encrypted cache, reusing the cached
     /// copy when the same version is already present with an unexpired
-    /// download license. Concurrent requests for the same model share a
-    /// single download.
+    /// download license that the session still authorizes. Concurrent
+    /// requests for the same model share a single download.
     public func downloadModel(
         _ model: some VRoidCharacterModelDownloadable
     ) async throws -> DownloadedVRoidModel {
@@ -283,11 +284,12 @@ public actor VRoidHubClient {
 
     private func performDownload(modelID: String, knownVersionID: String?) async throws -> DownloadedVRoidModel {
         if let versionID = knownVersionID,
-           let cached = await cachedDownloadedModel(modelID: modelID, versionID: versionID) {
-            return cached
+           let cached = await cache.validEntry(modelID: modelID, versionID: versionID),
+           try await isStillLicensed(cached) {
+            return DownloadedVRoidModel(downloadLicense: cached)
         }
 
-        let license = try await client.perform(api.issueDownloadLicense(characterModelID: modelID))
+        let license = try await perform(api.issueDownloadLicense(characterModelID: modelID))
 
         // The license response reveals and authorizes the current version. If
         // those exact encrypted bytes are cached, keep the new license and
@@ -296,14 +298,49 @@ public actor VRoidHubClient {
             return DownloadedVRoidModel(downloadLicense: license)
         }
 
-        let file = try await client.perform(api.modelFile(downloadLicenseID: license.id))
-        let data = try await client.perform(file)
+        let file = try await perform(api.modelFile(downloadLicenseID: license.id))
+        let data = try await perform(file)
         try await cache.store(modelData: data, license: license)
         return DownloadedVRoidModel(downloadLicense: license)
     }
 
-    private func cachedDownloadedModel(modelID: String, versionID: String) async -> DownloadedVRoidModel? {
-        await cache.validEntry(modelID: modelID, versionID: versionID).map(DownloadedVRoidModel.init)
+    /// Whether the session still authorizes a cached model's license. The
+    /// user may have signed out on another device or revoked this app on
+    /// VRoid Hub since the download, and a cached model must not outlive the
+    /// session. When VRoid Hub cannot answer (offline, a server failure), the
+    /// stored session is the best evidence available, so the cache is used;
+    /// without a stored session it never is.
+    private func isStillLicensed(_ license: VRoidDownloadLicense) async throws -> Bool {
+        do {
+            _ = try await perform(api.downloadLicense(id: license.id))
+            return true
+        } catch VRoidHubError.unauthorized {
+            throw VRoidHubError.unauthorized
+        } catch VRoidHubError.rateLimited {
+            return true
+        } catch let error as VRoidHubError where !error.isServerFailure {
+            // The license was withdrawn or refused: issuing a new one decides whether the model is still available
+            return false
+        } catch {
+            // The transport failed (offline) or VRoid Hub failed on its side
+            return true
+        }
+    }
+
+    /// Performs an API call. A rejected session (`unauthorized` even after
+    /// a token refresh) ends it, models included.
+    private func perform<Result>(_ call: VRoidHubCall<Result>) async throws -> Result {
+        do {
+            return try await client.perform(call)
+        } catch VRoidHubError.unauthorized {
+            try? await endSession()
+            throw VRoidHubError.unauthorized
+        }
+    }
+
+    private func endSession() async throws {
+        await cache.removeAll()
+        try await tokenManager.clear()
     }
 
     private var api: VRoidHubAPI {

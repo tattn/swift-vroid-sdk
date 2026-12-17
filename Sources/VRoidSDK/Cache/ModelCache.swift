@@ -76,4 +76,8 @@ actor ModelCache {
     func removeTemporaryFile(at url: URL) {
         files.removeTemporaryFile(at: url)
     }
+
+    func removeAll() {
+        files.removeAll()
+    }
 }

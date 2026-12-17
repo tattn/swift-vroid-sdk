@@ -170,4 +170,23 @@ struct ModelCacheTests {
 
         #expect(!FileManager.default.fileExists(atPath: leftover.path))
     }
+
+    @Test
+    func removeAllForgetsEveryModel() async throws {
+        let directory = makeTestDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = makeCache(directory: directory)
+        try await cache.store(modelData: Data("one".utf8), license: makeLicense(modelID: "m1"))
+        try await cache.store(modelData: Data("two".utf8), license: makeLicense(modelID: "m2"))
+
+        await cache.removeAll()
+
+        #expect(await cache.validEntry(modelID: "m1", versionID: "v1") == nil)
+        #expect(await cache.modelData(modelID: "m2", versionID: "v1") == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.appending(path: "Models").path))
+
+        // Storing again after the removal still works.
+        try await cache.store(modelData: Data("three".utf8), license: makeLicense(modelID: "m3"))
+        #expect(await cache.modelData(modelID: "m3", versionID: "v1") == Data("three".utf8))
+    }
 }

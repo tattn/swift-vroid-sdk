@@ -27,6 +27,16 @@ final class MockHTTPTransport: HTTPTransport {
         state.withLock { $0.routes.append(route) }
     }
 
+    /// Registers a route that takes precedence over the earlier ones.
+    func prependRoute(
+        method: String,
+        path: String,
+        respond: @escaping @Sendable (URLRequest) async throws -> VRoidHubResponse
+    ) {
+        let route = Route(matches: Self.matcher(method: method, path: path), respond: respond)
+        state.withLock { $0.routes.insert(route, at: 0) }
+    }
+
     var requests: [URLRequest] {
         state.withLock { $0.requests }
     }

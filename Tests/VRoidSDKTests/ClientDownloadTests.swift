@@ -19,17 +19,10 @@ struct ClientDownloadTests {
         fileBytes: Data = Data("vrm-file".utf8)
     ) {
         transport.route(method: "POST", path: "/api/download_licenses") { _ in
-            .json("""
-            {
-              "data": {
-                "id": "\(licenseID)",
-                "character_model_id": "\(modelID)",
-                "character_model_version_id": "\(versionID)",
-                "expires_at": "\(licenseExpiresAt)"
-              },
-              "error": null, "_links": null
-            }
-            """)
+            .json(Self.licenseJSON(id: licenseID, modelID: modelID, versionID: versionID, expiresAt: licenseExpiresAt))
+        }
+        transport.route(method: "GET", path: "/api/download_licenses/\(licenseID)") { _ in
+            .json(Self.licenseJSON(id: licenseID, modelID: modelID, versionID: versionID, expiresAt: licenseExpiresAt))
         }
         transport.route(method: "GET", path: "/api/download_licenses/\(licenseID)/download") { _ in
             VRoidHubResponse(statusCode: 302, headers: ["Location": "https://s3.example.com/file.vrm?sig=abc"])
@@ -40,6 +33,24 @@ struct ClientDownloadTests {
             #expect(request.value(forHTTPHeaderField: "X-Api-Version") == nil)
             return VRoidHubResponse(statusCode: 200, body: fileBytes)
         }
+    }
+
+    private static func isError(_ error: any Error, _ expected: VRoidHubError) -> Bool {
+        "\(error)" == "\(expected)"
+    }
+
+    private static func licenseJSON(id: String, modelID: String, versionID: String, expiresAt: String) -> String {
+        """
+        {
+          "data": {
+            "id": "\(id)",
+            "character_model_id": "\(modelID)",
+            "character_model_version_id": "\(versionID)",
+            "expires_at": "\(expiresAt)"
+          },
+          "error": null, "_links": null
+        }
+        """
     }
 
     @Test
@@ -60,7 +71,7 @@ struct ClientDownloadTests {
     }
 
     @Test
-    func reusesCacheForKnownVersionWithoutNetwork() async throws {
+    func reusesCacheForKnownVersionAfterConfirmingTheLicense() async throws {
         let fixture = makeClientFixture()
         defer { fixture.cleanUp() }
         stubDownloadEndpoints(fixture.transport)
@@ -69,12 +80,110 @@ struct ClientDownloadTests {
         let licenseRequests = fixture.transport.requests(method: "POST", path: "/api/download_licenses").count
         #expect(licenseRequests == 1)
 
-        // Second download with the version known: served entirely from cache.
+        // Second download with the version known: the session confirms the
+        // cached license, and the file is served from cache.
         let downloaded = try await fixture.client.downloadModel(
             StubModel(characterModelID: "m1", latestVersionID: "v1")
         )
         #expect(downloaded.characterModelVersionID == "v1")
+        #expect(fixture.transport.requests(method: "GET", path: "/api/download_licenses/lic1").count == 1)
         #expect(fixture.transport.requests(method: "POST", path: "/api/download_licenses").count == 1)
+        #expect(fixture.transport.requests(method: "GET", path: "/file.vrm").count == 1)
+    }
+
+    @Test
+    func signOutRemovesCachedModels() async throws {
+        let fixture = makeClientFixture()
+        defer { fixture.cleanUp() }
+        stubDownloadEndpoints(fixture.transport)
+        fixture.transport.route(method: "POST", path: "/oauth/revoke") { _ in VRoidHubResponse(statusCode: 200) }
+        let downloaded = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: nil))
+
+        try await fixture.client.signOut()
+
+        await #expect {
+            _ = try await fixture.client.modelData(for: downloaded)
+        } throws: { Self.isError($0, .cacheFailed) }
+        await #expect {
+            _ = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: "v1"))
+        } throws: { Self.isError($0, .unauthorized) }
+    }
+
+    @Test
+    func revokedSessionEndsItAndRemovesCachedModels() async throws {
+        let fixture = makeClientFixture()
+        defer { fixture.cleanUp() }
+        stubDownloadEndpoints(fixture.transport)
+        let downloaded = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: nil))
+        // The user revoked the app on VRoid Hub: the access token and the refresh token are both rejected.
+        fixture.transport.route(method: "POST", path: "/oauth/token") { _ in
+            .json(#"{ "error": "invalid_grant" }"#, statusCode: 400)
+        }
+        fixture.transport.prependRoute(method: "GET", path: "/api/download_licenses/lic1") { _ in
+            VRoidHubResponse(statusCode: 401)
+        }
+
+        await #expect {
+            _ = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: "v1"))
+        } throws: { Self.isError($0, .unauthorized) }
+        await #expect {
+            _ = try await fixture.client.modelData(for: downloaded)
+        } throws: { Self.isError($0, .cacheFailed) }
+        #expect(try await fixture.client.restoreSession() == nil)
+    }
+
+    @Test
+    func usesCacheWhenVRoidHubIsUnreachable() async throws {
+        let fixture = makeClientFixture()
+        defer { fixture.cleanUp() }
+        stubDownloadEndpoints(fixture.transport)
+        _ = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: nil))
+        fixture.transport.prependRoute(method: "GET", path: "/api/download_licenses/lic1") { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+
+        let downloaded = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: "v1"))
+
+        #expect(try await fixture.client.modelData(for: downloaded) == Data("vrm-file".utf8))
+        #expect(fixture.transport.requests(method: "POST", path: "/api/download_licenses").count == 1)
+    }
+
+    @Test
+    func neverUsesCacheWithoutASession() async throws {
+        let directory = makeTestDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let signedIn = MockHTTPTransport()
+        stubDownloadEndpoints(signedIn)
+        let token = VRoidOAuthToken(accessToken: "a1", refreshToken: "r1", expiresAt: .distantFuture)
+        _ = try await makeTestClient(transport: signedIn, cacheDirectory: directory, token: token)
+            .downloadModel(StubModel(characterModelID: "m1", latestVersionID: nil))
+
+        // A later run without a stored session, offline.
+        let offline = MockHTTPTransport()
+        offline.route(method: "GET", path: "/api/download_licenses/lic1") { _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let client = makeTestClient(transport: offline, cacheDirectory: directory, token: nil)
+
+        await #expect {
+            _ = try await client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: "v1"))
+        } throws: { Self.isError($0, .unauthorized) }
+        #expect(offline.requests.isEmpty)
+    }
+
+    @Test
+    func withdrawnLicenseIsIssuedAgain() async throws {
+        let fixture = makeClientFixture()
+        defer { fixture.cleanUp() }
+        stubDownloadEndpoints(fixture.transport)
+        _ = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: nil))
+        fixture.transport.prependRoute(method: "GET", path: "/api/download_licenses/lic1") { _ in
+            .json(#"{ "data": null, "error": { "code": "NOT_FOUND", "message": "" }, "_links": null }"#, statusCode: 404)
+        }
+
+        _ = try await fixture.client.downloadModel(StubModel(characterModelID: "m1", latestVersionID: "v1"))
+
+        #expect(fixture.transport.requests(method: "POST", path: "/api/download_licenses").count == 2)
         #expect(fixture.transport.requests(method: "GET", path: "/file.vrm").count == 1)
     }
 
@@ -96,6 +205,9 @@ struct ClientDownloadTests {
               "error": null, "_links": null
             }
             """)
+        }
+        fixture.transport.route(method: "GET", path: "/api/download_licenses/lic2") { _ in
+            .json(Self.licenseJSON(id: "lic2", modelID: "m1", versionID: "v1", expiresAt: "2026-08-15T00:00:00.000+09:00"))
         }
         fixture.transport.route(method: "GET", path: "/api/download_licenses/lic1/download") { _ in
             VRoidHubResponse(statusCode: 302, headers: ["Location": "https://s3.example.com/file.vrm"])

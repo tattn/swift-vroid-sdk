@@ -184,6 +184,14 @@ public final class VRoidModelCache {
         saveMetadata()
     }
 
+    /// Removes every cached model and temporary file. Call it when the
+    /// session ends (sign-out, or the user revoked the app on VRoid Hub):
+    /// models downloaded under a session must not stay usable after it.
+    public func removeAll() {
+        metadata = Metadata(formatVersion: Self.currentFormatVersion, entries: [:])
+        try? FileManager.default.removeItem(at: directory)
+    }
+
     // MARK: Temporary files
 
     /// A new location to write plaintext model data to for a reader that
